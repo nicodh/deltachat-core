@@ -4,7 +4,6 @@ use super::*;
 use crate::chat::{Chat, get_chat_contacts, send_text_msg};
 use crate::chatlist::Chatlist;
 use crate::key::secret_key_to_public_key;
-use crate::receive_imf::receive_imf;
 use crate::securejoin::get_securejoin_qr;
 use crate::test_utils::{
     self, TestContext, TestContextManager, TimeShiftFalsePositiveNote, receive_encrypted_imf, sync,
@@ -48,16 +47,6 @@ fn test_normalize_addr() {
     assert_eq!(addr_normalize("John@Doe.com"), "john@doe.com");
 }
 
-#[test]
-fn test_split_address_book() {
-    let book = "Name one\nAddress one\nName two\nAddress two\nrest name";
-    let list = split_address_book(book);
-    assert_eq!(
-        list,
-        vec![("Name one", "Address one"), ("Name two", "Address two")]
-    )
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_get_contacts() -> Result<()> {
     let mut tcm = TestContextManager::new();
@@ -73,8 +62,8 @@ async fn test_get_contacts() -> Result<()> {
     let contacts = Contact::get_all(&context.ctx, 0, Some("MyNameIsΔ")).await?;
     assert_eq!(contacts.len(), 0);
 
-    let claire_id = Contact::create(&context, "Δ-someone", "claire@example.org").await?;
-    let dave_id = Contact::create(&context, "", "dave@example.org").await?;
+    Contact::create(&context, "Δ-someone", "claire@example.org").await?;
+    Contact::create(&context, "", "dave@example.org").await?;
 
     let id = context.add_or_lookup_contact_id(&alice).await;
     assert_ne!(id, ContactId::UNDEFINED);
@@ -129,21 +118,6 @@ async fn test_get_contacts() -> Result<()> {
             _ => assert_eq!(contacts, vec![id, ContactId::SELF]),
         }
     }
-
-    // Search address-contacts by display name.
-    let contacts = Contact::get_all(&context, constants::DC_GCL_ADDRESS, Some("Δ-someone")).await?;
-    assert_eq!(contacts, vec![claire_id]);
-
-    // Get all address-contacts. Newer contacts go first.
-    let contacts = Contact::get_all(&context, constants::DC_GCL_ADDRESS, None).await?;
-    assert_eq!(contacts, vec![dave_id, claire_id]);
-    let contacts = Contact::get_all(
-        &context,
-        constants::DC_GCL_ADDRESS | constants::DC_GCL_ADD_SELF,
-        None,
-    )
-    .await?;
-    assert_eq!(contacts, vec![dave_id, claire_id, ContactId::SELF]);
 
     // Reset the user-provided name for Alice.
     id.set_name(&context, "").await?;
@@ -226,24 +200,28 @@ async fn test_is_self_addr() -> Result<()> {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_add_or_lookup() {
-    // add some contacts, this also tests add_address_book()
     let t = TestContext::new_alice().await;
-    let book = concat!(
-        "  Name one  \n one@eins.org \n",
-        "Name two\ntwo@deux.net\n",
-        "Invalid\n+1234567890\n", // invalid, should be ignored
-        "\nthree@drei.sam\n",
-        "Name two\ntwo@deux.net\n", // should not be added again
-        "\nWonderland, Alice <alice@w.de>\n",
-    );
-    assert_eq!(Contact::add_address_book(&t, book).await.unwrap(), 4);
-    t.assert_warn(r#"invalid address "+1234567890""#).await;
+    const FPR_ONE: &str = "1111";
+    const FPR_TWO: &str = "2222";
+    const FPR_THREE: &str = "3333";
+    const FPR_ALICE: &str = "4444";
+    for (name, addr, fingerprint) in [
+        ("Name one", "one@eins.org", FPR_ONE),
+        ("Name two", "two@deux.net", FPR_TWO),
+        ("", "three@drei.sam", FPR_THREE),
+        ("Wonderland, Alice", "alice@w.de", FPR_ALICE),
+    ] {
+        Contact::add_or_lookup_ext(&t, name, addr, fingerprint, Origin::AddressBook)
+            .await
+            .unwrap();
+    }
 
     // check first added contact, this modifies authname because it is empty
-    let (contact_id, sth_modified) = Contact::add_or_lookup(
+    let (contact_id, sth_modified) = Contact::add_or_lookup_ext(
         &t,
         "bla foo",
         &ContactAddress::new("one@eins.org").unwrap(),
+        FPR_ONE,
         Origin::IncomingUnknownTo,
     )
     .await
@@ -258,10 +236,11 @@ async fn test_add_or_lookup() {
     assert_eq!(contact.get_addr(), "one@eins.org");
 
     // modify first added contact
-    let (contact_id_test, sth_modified) = Contact::add_or_lookup(
+    let (contact_id_test, sth_modified) = Contact::add_or_lookup_ext(
         &t,
         "Real one",
         &ContactAddress::new(" one@eins.org  ").unwrap(),
+        FPR_ONE,
         Origin::ManuallyCreated,
     )
     .await
@@ -274,10 +253,11 @@ async fn test_add_or_lookup() {
     assert!(!contact.is_blocked());
 
     // check third added contact (contact without name)
-    let (contact_id, sth_modified) = Contact::add_or_lookup(
+    let (contact_id, sth_modified) = Contact::add_or_lookup_ext(
         &t,
         "",
         &ContactAddress::new("three@drei.sam").unwrap(),
+        FPR_THREE,
         Origin::IncomingUnknownTo,
     )
     .await
@@ -290,10 +270,11 @@ async fn test_add_or_lookup() {
     assert_eq!(contact.get_addr(), "three@drei.sam");
 
     // add name to third contact from incoming message (this becomes authorized name)
-    let (contact_id_test, sth_modified) = Contact::add_or_lookup(
+    let (contact_id_test, sth_modified) = Contact::add_or_lookup_ext(
         &t,
         "m. serious",
         &ContactAddress::new("three@drei.sam").unwrap(),
+        FPR_THREE,
         Origin::IncomingUnknownFrom,
     )
     .await
@@ -304,10 +285,11 @@ async fn test_add_or_lookup() {
     assert!(!contact.is_blocked());
 
     // manually edit name of third contact (does not changed authorized name)
-    let (contact_id_test, sth_modified) = Contact::add_or_lookup(
+    let (contact_id_test, sth_modified) = Contact::add_or_lookup_ext(
         &t,
         "schnucki",
         &ContactAddress::new("three@drei.sam").unwrap(),
+        FPR_THREE,
         Origin::ManuallyCreated,
     )
     .await
@@ -319,10 +301,11 @@ async fn test_add_or_lookup() {
     assert!(!contact.is_blocked());
 
     // Fourth contact:
-    let (contact_id, sth_modified) = Contact::add_or_lookup(
+    let (contact_id, sth_modified) = Contact::add_or_lookup_ext(
         &t,
         "",
         &ContactAddress::new("alice@w.de").unwrap(),
+        FPR_ALICE,
         Origin::IncomingUnknownTo,
     )
     .await
@@ -1090,27 +1073,6 @@ async fn test_contact_freshness_blocked() -> Result<()> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_contact_freshness_address_contact() -> Result<()> {
-    let mut tcm = TestContextManager::new();
-    let alice = tcm.alice().await;
-    alice.allow_unencrypted().await?;
-    let bob = tcm.bob().await;
-    bob.allow_unencrypted().await?;
-
-    // Alice sends a message to Bob
-    let alice_chat = alice.create_email_chat(&bob).await;
-    let sent_msg = alice.send_text(alice_chat.id, "moin").await;
-
-    // Bob receives message, contact's freshness is "normal", even though the messages was just received
-    let msg = bob.recv_msg(&sent_msg).await;
-    let contact = Contact::get_by_id(&bob, msg.from_id).await?;
-    assert!(!contact.is_key_contact());
-    assert_eq!(contact.get_freshness(), Freshness::Normal);
-
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn test_was_seen_recently_event() -> Result<()> {
     let mut tcm = TestContextManager::new();
     let alice = tcm.alice().await;
@@ -1151,51 +1113,6 @@ async fn test_was_seen_recently_event() -> Result<()> {
     bob.assert_warn("receiving from an empty and closed channel")
         .await;
     Ok(())
-}
-
-async fn test_lookup_id_by_addr_recent_ext(accept_unencrypted_chat: bool) -> Result<()> {
-    let mut tcm = TestContextManager::new();
-    let bob = &tcm.bob().await;
-    bob.allow_unencrypted().await?;
-
-    let raw = include_bytes!("../../test-data/message/thunderbird_with_autocrypt.eml");
-    assert!(std::str::from_utf8(raw)?.contains("Date: Thu, 24 Nov 2022 20:05:57 +0100"));
-    let received_msg = receive_imf(bob, raw, false).await?.unwrap();
-    received_msg.chat_id.accept(bob).await?;
-
-    let raw = r#"From: Alice <alice@example.org>
-To: bob@example.net
-Message-ID: message$TIME@example.org
-Content-Type: text/plain; charset=utf-8; format=flowed; delsp=no
-Date: Thu, 24 Nov 2022 $TIME +0100
-
-Hi"#
-    .to_string();
-    for (time, is_key_contact) in [("20:05:57", true), ("20:05:58", !accept_unencrypted_chat)] {
-        let raw = raw.replace("$TIME", time);
-        let received_msg = receive_imf(bob, raw.as_bytes(), false).await?.unwrap();
-        if accept_unencrypted_chat {
-            received_msg.chat_id.accept(bob).await?;
-        }
-        let contact_id = Contact::lookup_id_by_addr(bob, "alice@example.org", Origin::Unknown)
-            .await?
-            .unwrap();
-        let contact = Contact::get_by_id(bob, contact_id).await?;
-        assert_eq!(contact.is_key_contact(), is_key_contact);
-    }
-    Ok(())
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_lookup_id_by_addr_recent() -> Result<()> {
-    let accept_unencrypted_chat = true;
-    test_lookup_id_by_addr_recent_ext(accept_unencrypted_chat).await
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn test_lookup_id_by_addr_recent_accepted() -> Result<()> {
-    let accept_unencrypted_chat = false;
-    test_lookup_id_by_addr_recent_ext(accept_unencrypted_chat).await
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

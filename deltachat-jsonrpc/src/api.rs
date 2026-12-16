@@ -769,21 +769,6 @@ impl CommandApi {
         Ok(l)
     }
 
-    /// Returns chats similar to the given one.
-    ///
-    /// Experimental API, subject to change without notice.
-    async fn get_similar_chat_ids(&self, account_id: u32, chat_id: u32) -> Result<Vec<u32>> {
-        let ctx = self.get_context(account_id).await?;
-        let chat_id = ChatId::new(chat_id);
-        let list = chat_id
-            .get_similar_chat_ids(&ctx)
-            .await?
-            .into_iter()
-            .map(|(chat_id, _metric)| chat_id.to_u32())
-            .collect();
-        Ok(list)
-    }
-
     async fn get_chatlist_items_by_entries(
         &self,
         account_id: u32,
@@ -1013,11 +998,6 @@ impl CommandApi {
     ///   group
     ///
     /// - for broadcast channels, all recipients are returned, DC_CONTACT_ID_SELF is not included
-    ///
-    /// - for mailing lists, the behavior is not documented currently, we will decide on that later.
-    ///   for now, the UI should not show the list for mailing lists.
-    ///   (we do not know all members and there is not always a global mailing list address,
-    ///   so we could return only SELF or the known members; this is not decided yet)
     async fn get_chat_contacts(&self, account_id: u32, chat_id: u32) -> Result<Vec<u32>> {
         let ctx = self.get_context(account_id).await?;
         let contacts = chat::get_chat_contacts(&ctx, ChatId::new(chat_id)).await?;
@@ -1057,19 +1037,6 @@ impl CommandApi {
     ) -> Result<u32> {
         let ctx = self.get_context(account_id).await?;
         chat::create_group(&ctx, &name).await.map(|id| id.to_u32())
-    }
-
-    /// Create a new unencrypted group chat.
-    ///
-    /// Same as [`Self::create_group_chat`], but the chat is unencrypted and can only have
-    /// address-contacts. NB: Chats with similar names and the same members are merged on other
-    /// devices, but usually users don't create such chats and look up the existing one instead, so
-    /// chat split on the first device is acceptable.
-    async fn create_group_chat_unencrypted(&self, account_id: u32, name: String) -> Result<u32> {
-        let ctx = self.get_context(account_id).await?;
-        chat::create_group_unencrypted(&ctx, &name)
-            .await
-            .map(|id| id.to_u32())
     }
 
     /// Deprecated 2025-07 in favor of create_broadcast().
@@ -1694,14 +1661,11 @@ impl CommandApi {
         .await
     }
 
-    /// Add a single contact as a result of an explicit user action.
+    /// Deprecated 2026-12. UIs should not offer to create a contact by email address
+    /// and should not support mailto: links.
+    /// This API is about to be removed.
     ///
-    /// This will always create or look up an address-contact,
-    /// i.e. a contact identified by an email address,
-    /// with all messages sent to and from this contact being unencrypted.
-    /// If the user just clicked on an email address,
-    /// you should first check [`Self::lookup_contact_id_by_addr`]/`lookupContactIdByAddr.`,
-    /// and only if there is no contact yet, call this function here.
+    /// Add a single contact as a result of an explicit user action.
     ///
     /// Returns contact id of the created or existing contact.
     async fn create_contact(
@@ -1757,11 +1721,8 @@ impl CommandApi {
 
     /// Returns ids of known and unblocked contacts.
     ///
-    /// By default, key-contacts are listed.
-    ///
     /// * `list_flags` - A combination of flags:
     ///   - `DC_GCL_ADD_SELF` - Add SELF unless filtered by other parameters.
-    ///   - `DC_GCL_ADDRESS` - List address-contacts instead of key-contacts.
     /// * `query` - A string to filter the list.
     async fn get_contact_ids(
         &self,
@@ -1853,6 +1814,10 @@ impl CommandApi {
         Contact::get_encrinfo(&ctx, ContactId::new(contact_id)).await
     }
 
+    /// Deprecated 2026-12. UIs should not offer to create a contact by email address
+    /// and should not support mailto: links.
+    /// This API is about to be removed.
+    ///
     /// Looks up a known and unblocked contact with a given e-mail address.
     /// To get a list of all known and unblocked contacts, use contacts_get_contacts().
     ///
@@ -2077,8 +2042,9 @@ impl CommandApi {
     }
 
     /// Renders the given text as a QR code SVG image.
-    async fn create_qr_svg(&self, text: String) -> Result<String> {
-        create_qr_svg(&text)
+    async fn create_qr_svg(&self, account_id: u32, text: String) -> Result<String> {
+        let ctx = self.get_context(account_id).await?;
+        create_qr_svg(&ctx, &text).await
     }
 
     /// Gets a backup from a remote provider.
@@ -2625,7 +2591,8 @@ impl CommandApi {
     }
 
     /// for desktop, get stickers from stickers folder,
-    /// grouped by the collection/folder they are in.
+    /// grouped by the collection/folder they are in,
+    /// most recently added first.
     async fn misc_get_stickers(&self, account_id: u32) -> Result<HashMap<String, Vec<String>>> {
         let ctx = self.get_context(account_id).await?;
         let account_folder = ctx
@@ -2653,17 +2620,28 @@ impl CommandApi {
                     || sticker_name.ends_with(".webp")
                     || sticker_name.ends_with(".gif")
                 {
-                    sticker_paths.push(
+                    let modified = sticker_entry
+                        .metadata()
+                        .await
+                        .and_then(|m| m.modified())
+                        .unwrap_or(std::time::UNIX_EPOCH);
+                    sticker_paths.push((
+                        std::cmp::Reverse(modified),
                         sticker_entry
                             .path()
                             .to_str()
                             .map(|s| s.to_owned())
                             .context("path conversion to string failed")?,
-                    );
+                    ));
                 }
             }
             if !sticker_paths.is_empty() {
-                result.insert(pack_name, sticker_paths);
+                // Most recently added first.
+                sticker_paths.sort_unstable();
+                result.insert(
+                    pack_name,
+                    sticker_paths.into_iter().map(|(_, path)| path).collect(),
+                );
             }
         }
 

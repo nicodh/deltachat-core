@@ -97,21 +97,35 @@ typedef struct _dc_event_emitter dc_accounts_event_emitter_t;
  * dc_start_io(context);
  * ~~~
  *
- * Now you can **send the first message:**
+ * Now you can **send the first message.**
+ * First, you need to get into contact via an invite link
+ * (which can be in the form of a QR code or a link):
+ * Get the invite link from another Delta Chat app
+ * (e.g. by tapping on the QR code icon -> share/copy link),
+ * or from a second context using dc_get_securejoin_qr():
  *
  * ~~~
- * // use a real testing address here
- * uint32_t contact_id = dc_create_contact(context, NULL, "bob@example.org");
- * uint32_t chat_id    = dc_create_chat_by_contact_id(context, contact_id);
+ * char* qr = dc_get_securejoin_qr(other_context, 0); // 0 = invite to a 1:1 chat
+ * ~~~
  *
+ * Then, on your context, start the handshake:
+ *
+ * ~~~
+ * uint32_t chat_id = dc_join_securejoin(context, qr);
+ * ~~~
+ *
+ * dc_join_securejoin() returns immediately;
+ * the handshake runs in the background.
+ * Once your event handler receives DC_EVENT_SECUREJOIN_JOINER_PROGRESS
+ * with `data2` set to 1000, you can send messages to the chat:
+ *
+ * ~~~
  * dc_send_text_msg(context, chat_id, "Hi, here is my first message!");
  * ~~~
  *
  * dc_send_text_msg() returns immediately;
  * the sending itself is done in the background.
- * If you check the testing address (bob),
- * you should receive a normal e-mail.
- * Answer this e-mail in any e-mail program with "Got it!",
+ * Answer the message in the other Delta Chat app with "Got it!",
  * and the IO you started above will **receive the message**.
  *
  * You can then **list all messages** of a chat as follows:
@@ -400,10 +414,13 @@ char*           dc_get_blobdir               (const dc_context_t* context);
  * - `mdns_enabled` = 0=do not send or request read receipts,
  *                    1=send and request read receipts
  *                    default=send and request read receipts, only send but not request if `bot` is set
- * - `bcc_self`     = 0=do not send a copy of outgoing messages to self,
- *                    1=send a copy of outgoing messages to self (default).
- *                    Sending messages to self is needed for a proper multi-account setup,
- *                    however, on the other hand, may lead to unwanted notifications in non-delta clients.
+ * - `bcc_self`     = 1=there are other devices using this profile (multi-device),
+ *                    0=this is the only device (single-device, default).
+ *                    Called `bcc_self` for historical reasons:
+ *                    If there are multiple devices, then outgoing messages need to
+ *                    be sent to self as a BCC-copy.
+ *                    This is automatically enabled when importing/exporting a backup,
+ *                    setting up a second device, or receiving a sync message.
  * - `delete_device_after` = 0=do not delete messages from device automatically (default),
  *                    >=1=seconds, after which messages are deleted automatically from the device.
  *                    Messages in the "saved messages" chat (see dc_chat_is_self_talk()) are skipped.
@@ -469,7 +486,6 @@ char*           dc_get_blobdir               (const dc_context_t* context);
  *                       0 = Everybody (except explicitly blocked contacts),
  *                       1 = Contacts (default, does not include contact requests),
  *                       2 = Nobody (calls never result in a notification).
- * - `force_encryption` = 1 (default) to force encryption, 0 to allow unencrypted messages.
  *
  * Also, there are configs that are only needed
  * if you want to use the deprecated dc_configure() API, such as:
@@ -1391,21 +1407,6 @@ int             dc_get_fresh_msg_cnt         (dc_context_t* context, uint32_t ch
 
 
 /**
- * Returns a list of similar chats.
- *
- * @warning This is an experimental API which may change or be removed in the future.
- *
- * @memberof dc_context_t
- * @param context The context object as returned from dc_context_new().
- * @param chat_id The ID of the chat for which to find similar chats.
- * @return The list of similar chats.
- *     On errors, NULL is returned.
- *     Must be freed using dc_chatlist_unref() when no longer used.
- */
-dc_chatlist_t*     dc_get_similar_chatlist   (dc_context_t* context, uint32_t chat_id);
-
-
-/**
  * Estimate the number of messages that will be deleted
  * by the dc_set_config()-option `delete_device_after`.
  * This is typically used to show the estimated impact to the user
@@ -1597,8 +1598,8 @@ void            dc_delete_chat               (dc_context_t* context, uint32_t ch
  * Block a chat.
  *
  * Blocking single chats blocks the corresponding contact. Blocking
- * mailing lists creates a pseudo-contact in the list of blocked
- * contacts, so blocked mailing lists can be discovered and unblocked
+ * incoming channels creates a pseudo-contact in the list of blocked
+ * contacts, so blocked channels can be discovered and unblocked
  * the same way as the contacts. Blocking group chats deletes the
  * chat without blocking any contacts, so it may pop up again later.
  *
@@ -1633,11 +1634,6 @@ void            dc_accept_chat               (dc_context_t* context, uint32_t ch
  *   group
  *
  * - for broadcasts, all recipients are returned, DC_CONTACT_ID_SELF is not included
- *
- * - for mailing lists, the behavior is not documented currently, we will decide on that later.
- *   for now, the UI should not show the list for mailing lists.
- *   (we do not know all members and there is not always a global mailing list address,
- *   so we could return only SELF or the known members; this is not decided yet)
  *
  * @memberof dc_context_t
  * @param context The context object as returned from dc_context_new().
@@ -2121,6 +2117,10 @@ int             dc_may_be_valid_addr         (const char* addr);
 
 
 /**
+ * Deprecated 2026-12. UIs should not offer to create a contact by email address
+ * and should not support mailto: links.
+ * This API is about to be removed.
+ *
  * Looks up a known and unblocked contact with a given e-mail address.
  * To get a list of all known and unblocked contacts, use dc_get_contacts().
  *
@@ -2147,22 +2147,9 @@ uint32_t        dc_lookup_contact_id_by_addr (dc_context_t* context, const char*
 
 
 /**
- * Add a single contact as a result of an _explicit_ user action.
- *
- * We assume, the contact name, if any, is entered by the user and is used "as is" therefore,
- * normalize() is _not_ called for the name. If the contact is blocked, it is unblocked.
- *
- * To add a number of contacts, see dc_add_address_book() which is much faster for adding
- * a bunch of addresses.
- *
- * This will always create or look up an address-contact,
- * i.e. a contact identified by an email address,
- * with all messages sent to and from this contact being unencrypted.
- * If the user just clicked on an email address,
- * you should first check `lookup_contact_id_by_addr`,
- * and only if there is no contact yet, call this function here.
- *
- * May result in a #DC_EVENT_CONTACTS_CHANGED event.
+ * Deprecated 2026-12. UIs should not offer to create a contact by email address
+ * and should not support mailto: links.
+ * This API is about to be removed.
  *
  * @memberof dc_context_t
  * @param context The context object.
@@ -2177,33 +2164,6 @@ uint32_t        dc_create_contact            (dc_context_t* context, const char*
 
 
 #define         DC_GCL_ADD_SELF              0x02
-#define         DC_GCL_ADDRESS               0x04
-
-
-/**
- * Add a number of contacts.
- *
- * Typically used to add the whole address book from the OS. As names here are typically not
- * well formatted, we call normalize() for each name given.
- *
- * No e-mail address is added twice.
- * Trying to add e-mail addresses that are already in the contact list,
- * results in updating the name unless the name was changed manually by the user.
- * If any e-mail address or any name is really updated,
- * the event #DC_EVENT_CONTACTS_CHANGED is sent.
- *
- * To add a single contact entered by the user, you should prefer dc_create_contact(),
- * however, for adding a bunch of addresses, this function is _much_ faster.
- *
- * @memberof dc_context_t
- * @param context The context object.
- * @param addr_book A multi-line string in the format
- *     `Name one\nAddress one\nName two\nAddress two`.
- *      If an e-mail address already exists, the name is updated
- *      unless it was edited manually by dc_create_contact() before.
- * @return The number of modified or added contacts.
- */
-int             dc_add_address_book          (dc_context_t* context, const char* addr_book);
 
 
 /**
@@ -2233,13 +2193,11 @@ dc_array_t*     dc_import_vcard              (dc_context_t* context, const char*
  * Returns known and unblocked contacts.
  *
  * To get information about a single contact, see dc_get_contact().
- * By default, key-contacts are listed.
  *
  * @memberof dc_context_t
  * @param context The context object.
  * @param flags A combination of flags:
  *     - DC_GCL_ADD_SELF: SELF is added to the list unless filtered by other parameters
- *     - DC_GCL_ADDRESS: List address-contacts instead of key-contacts.
  * @param query A string to filter the list. Typically used to implement an
  *     incremental search. NULL for no filtering.
  * @return An array containing all contact IDs. Must be dc_array_unref()'d
@@ -2446,12 +2404,10 @@ void            dc_stop_ongoing_process      (dc_context_t* context);
 #define         DC_QR_ASK_VERIFYCONTACT      200 // id=contact
 #define         DC_QR_ASK_VERIFYGROUP        202 // text1=groupname
 #define         DC_QR_ASK_VERIFYBROADCAST    204 // text1=broadcast name
-#define         DC_QR_FPR_OK                 210 // id=contact
 #define         DC_QR_ACCOUNT                250 // text1=domain
 #define         DC_QR_BACKUP2                252
 #define         DC_QR_BACKUP_TOO_NEW         255
 #define         DC_QR_PROXY                  271 // text1=address (e.g. "127.0.0.1:9050")
-#define         DC_QR_ADDR                   320 // id=contact
 #define         DC_QR_TEXT                   330 // text1=text
 #define         DC_QR_URL                    332 // text1=URL
 #define         DC_QR_ERROR                  400 // text1=error string
@@ -2482,11 +2438,6 @@ void            dc_stop_ongoing_process      (dc_context_t* context);
  *   ask whether to join the chat;
  *   if so, start the protocol with dc_join_securejoin().
  *
- * - DC_QR_FPR_OK with dc_lot_t::id=Contact ID:
- *   contact fingerprint matches,
- *   ask the user if they want to start chatting;
- *   if so, call dc_create_chat_by_contact_id().
- *
  * - DC_QR_ACCOUNT dc_lot_t::text1=domain:
  *   ask the user if they want to create an account on the given domain,
  *   if so, call dc_set_config_from_qr() and then dc_configure().
@@ -2504,12 +2455,6 @@ void            dc_stop_ongoing_process      (dc_context_t* context);
  *   if so, call dc_set_config_from_qr() and restart I/O.
  *   On success, dc_get_config(context, "proxy_url")
  *   will contain the new proxy in normalized form as the first element.
- *
- * - DC_QR_ADDR with dc_lot_t::id=Contact ID:
- *   e-mail address scanned, optionally, a draft message could be set in
- *   dc_lot_t::text1 in which case dc_lot_t::text1_meaning will be DC_TEXT1_DRAFT;
- *   ask the user if they want to start chatting;
- *   if so, call dc_create_chat_by_contact_id().
  *
  * - DC_QR_TEXT with dc_lot_t::text1=Text:
  *   Text scanned,
@@ -2583,7 +2528,7 @@ char*           dc_get_securejoin_qr         (dc_context_t* context, uint32_t ch
  * Get QR code image from the QR code text generated by dc_get_securejoin_qr().
  * See dc_get_securejoin_qr() for details about the contained QR code.
  *
- * @deprecated 2024-10 use dc_create_qr_svg(dc_get_securejoin_qr()) instead.
+ * @deprecated 2024-10 use dc_create_qr_svg(context, dc_get_securejoin_qr()) instead.
  * @memberof dc_context_t
  * @param context The context object.
  * @param chat_id group-chat-id for secure-join or 0 for setup-contact,
@@ -2756,12 +2701,13 @@ dc_array_t* dc_get_locations                (dc_context_t* context, uint32_t cha
  * The QR code is returned as a square SVG image.
  *
  * @memberof dc_context_t
+ * @param context The context object.
  * @param payload The content for the QR code.
  * @return SVG image with the QR code.
  *     On errors, an empty string is returned.
  *     The returned string must be released using dc_str_unref() after usage.
  */
-char*           dc_create_qr_svg             (const char* payload);
+char*           dc_create_qr_svg             (dc_context_t* context, const char* payload);
 
 
 /**
@@ -2852,7 +2798,7 @@ char* dc_backup_provider_get_qr (const dc_backup_provider_t* backup_provider);
  * This works like dc_backup_provider_qr() but returns the text of a rendered
  * SVG image containing the QR code.
  *
- * @deprecated 2024-10 use dc_create_qr_svg(dc_backup_provider_get_qr()) instead.
+ * @deprecated 2024-10 use dc_create_qr_svg(context, dc_backup_provider_get_qr()) instead.
  * @memberof dc_backup_provider_t
  * @param backup_provider The backup provider object as created by
  *    dc_backup_provider_new().
@@ -3604,19 +3550,6 @@ int             dc_chat_get_type             (const dc_chat_t* chat);
 
 
 /**
- * Returns the address where messages are sent to if the chat is a mailing list.
- * If you just want to know if a mailing list can be written to,
- * use dc_chat_can_send() instead.
- *
- * @memberof dc_chat_t
- * @param chat The chat object.
- * @return The mailing list address. Must be released using dc_str_unref() after usage.
- *     If there is no such address, an empty string is returned, NULL is never returned.
- */
-char*           dc_chat_get_mailinglist_addr (const dc_chat_t* chat);
-
-
-/**
  * Get name of a chat. For single chats, this is the name of the contact.
  * For group chats, this is the name given e.g. to dc_create_group_chat() or
  * received by a group-creation message.
@@ -3754,21 +3687,6 @@ int             dc_chat_is_device_talk       (const dc_chat_t* chat);
  * @return 1=chat is writable, 0=chat is not writable.
  */
 int             dc_chat_can_send              (const dc_chat_t* chat);
-
-
-/**
- * Check if the chat is encrypted.
- *
- * Single chats with key-contacts and group chats with key-contacts
- * are encrypted.
- * Single chats with emails contacts and ad-hoc groups
- * created for email threads are not encrypted.
- *
- * @memberof dc_chat_t
- * @param chat The chat object.
- * @return 1=chat is encrypted, 0=chat is not encrypted.
- */
-int             dc_chat_is_encrypted         (const dc_chat_t *chat);
 
 
 /**
@@ -4201,20 +4119,6 @@ int             dc_msg_get_duration           (const dc_msg_t* msg);
 
 
 /**
- * Check if message was correctly encrypted and signed.
- *
- * Historically, UIs showed a small padlock on the message then.
- * Today, the UIs should instead
- * show a small email-icon on the message if the message is not encrypted or signed,
- * and nothing otherwise.
- *
- * @memberof dc_msg_t
- * @param msg The message object.
- * @return 1=message correctly encrypted and signed, no need to show anything; 0=show email-icon beside the message.
- */
-int             dc_msg_get_showpadlock        (const dc_msg_t* msg);
-
-/**
  * Check if an incoming message is a bot message, i.e. automatically submitted.
  *
  * Return value for outgoing messages is unspecified.
@@ -4328,17 +4232,8 @@ char*           dc_msg_get_summary_text       (const dc_msg_t* msg, int add_forw
  * If this returns non-NULL, put a `~` before the override-sender-name and show the
  * override-sender-name and the sender's avatar even in single chats.
  *
- * In mailing lists, sender display name and sender address do not always belong together.
- * In this case, this function gives you the name that should actually be shown over the message.
- *
- * Also, sometimes, we need to indicate a different sender in single chats:
- * Suppose that our user writes an e-mail to support@delta.chat, which forwards to 
- * Bob <bob@delta.chat>, and Bob replies.
- * 
- * Then, Bob's reply is shown in our single chat with support@delta.chat and the override-sender-name is
- * set to `Bob`. The UI should show the sender name as `~Bob` and show the avatar, just
- * as in group messages. If the user then taps on the avatar, they can see that this message
- * comes from bob@delta.chat.
+ * This gives bots the opportunity to set a different displayname per-message,
+ * e.g. for bridges.
  * 
  * You should show a `~` before the override-sender-name in chats, so that the user can
  * see that this isn't the sender's actual name.
@@ -4463,9 +4358,6 @@ int             dc_msg_is_info                (const dc_msg_t* msg);
  * - DC_INFO_MEMBER_REMOVED_FROM_GROUP (5) - "Member CONTACT removed by OTHER_CONTACT"
  * - DC_INFO_EPHEMERAL_TIMER_CHANGED (10) - "Disappearing messages CHANGED_TO by CONTACT"
  * - DC_INFO_PROTECTION_ENABLED (11) - Info-message for "Chat is protected"
- * - DC_INFO_INVALID_UNENCRYPTED_MAIL (13) - Info-message for "Provider requires end-to-end encryption which is not setup yet",
- *   the UI should change the corresponding string using #DC_STR_INVALID_UNENCRYPTED_MAIL
- *   and also offer a way to fix the encryption, eg. by a button offering a QR scan
  * - DC_INFO_WEBXDC_INFO_MESSAGE (32) - Info-message created by webxdc app sending `update.info`
  * - DC_INFO_CHAT_E2EE (50) - Info-message for "Chat is end-to-end-encrypted"
  * - DC_INFO_GROUP_DESCRIPTION_CHANGED (70) - Info-message "Description changed", UI should open the profile with the description
@@ -4526,7 +4418,6 @@ uint32_t        dc_msg_get_info_contact_id    (const dc_msg_t* msg);
 #define         DC_INFO_LOCATION_ONLY              9
 #define         DC_INFO_EPHEMERAL_TIMER_CHANGED   10
 #define         DC_INFO_PROTECTION_ENABLED        11
-#define         DC_INFO_INVALID_UNENCRYPTED_MAIL  13
 #define         DC_INFO_WEBXDC_INFO_MESSAGE       32
 #define         DC_INFO_CHAT_E2EE                 50
 #define         DC_INFO_GROUP_DESCRIPTION_CHANGED 70
@@ -4558,14 +4449,14 @@ char*           dc_msg_get_webxdc_href        (const dc_msg_t* msg);
  *
  * A message can have an associated error status if something went wrong when sending or
  * receiving message itself. The error status is free-form text and should not be further parsed,
- * rather it's presence is meant to indicate *something* went wrong with the message and the
+ * rather its presence is meant to indicate *something* went wrong with the message and the
  * text of the error is detailed information on what.
  * 
  * Some common reasons error can be associated with messages are:
  * * Lack of valid signature on an e2ee message, usually for received messages.
  * * Failure to decrypt an e2ee message, usually for received messages.
- * * When a message could not be delivered to one or more recipients the non-delivery
- *   notification text can be stored in the error status.
+ * * When a message could not be delivered to one or more recipients the
+ *   SMTP error text can be stored in the error status.
  *
  * @memberof dc_msg_t
  * @param msg The message object.
@@ -4951,7 +4842,7 @@ uint32_t        dc_msg_get_saved_msg_id     (const dc_msg_t* msg);
  * By default, these names are equal,
  * but functions working with contact names
  * (e.g. dc_contact_get_name(), dc_contact_get_display_name(),
- * dc_create_contact() or dc_add_address_book())
+ * or dc_create_contact())
  * only affect the given-name.
  */
 
@@ -5142,20 +5033,6 @@ int             dc_contact_is_blocked        (const dc_contact_t* contact);
  * @return 0 if the contact is not a bot, 1 otherwise.
  */
 int             dc_contact_is_bot            (dc_contact_t* contact);
-
-
-/**
- * Returns whether contact is a key-contact,
- * i.e. it is identified by the public key
- * rather than the email address.
- *
- * If so, all messages to and from this contact are encrypted.
- *
- * @memberof dc_contact_t
- * @param contact The contact object.
- * @return 1 if the contact is a key-contact, 0 if it is an address-contact.
- */
-int             dc_contact_is_key_contact    (dc_contact_t* contact);
 
 
 /**
@@ -5489,18 +5366,6 @@ int64_t         dc_lot_get_timestamp     (const dc_lot_t* lot);
 #define         DC_CHAT_TYPE_GROUP           120
 
 /**
- * A mailing list.
- *
- * This is similar to groups,
- * however, the member list cannot be retrieved completely
- * and cannot be changed using an API from this library.
- * Mailing lists are created as needed by incoming messages
- * and usually require some special server;
- * they cannot be created by a function call as the other chat types.
- */
-#define         DC_CHAT_TYPE_MAILINGLIST     140
-
-/**
  * Outgoing broadcast channel, called "Channel" in the UI.
  *
  * The user can send into this chat,
@@ -5518,10 +5383,6 @@ int64_t         dc_lot_get_timestamp     (const dc_lot_t* lot);
  *
  * This chat is read-only,
  * and we do not know who the other recipients are.
- *
- * This is similar to `DC_CHAT_TYPE_MAILINGLIST`,
- * with the main difference being that
- * broadcasts are encrypted.
  *
  * Called `broadcast` here rather than `channel`,
  * because the word "channel" already appears a lot in the code,
@@ -7112,13 +6973,6 @@ void dc_event_unref(dc_event_t* event);
 /// `%1$s` will be replaced by the added member's name.
 #define DC_STR_MESSAGE_ADD_MEMBER 173
 
-/// "Your email provider %1$s requires end-to-end encryption which is not setup yet."
-///
-/// Used as info messages when a message cannot be sent because it cannot be encrypted.
-///
-/// `%1$s` will be replaced by the provider's domain.
-#define DC_STR_INVALID_UNENCRYPTED_MAIL 174
-
 /// "You reacted %1$s to '%2$s'"
 ///
 /// `%1$s` will be replaced by the reaction, usually an emoji
@@ -7232,11 +7086,6 @@ void dc_event_unref(dc_event_t* event);
 /// Description in connectivity view when proxy is enabled.
 #define DC_STR_PROXY_ENABLED_DESCRIPTION  221
 
-/// "Messages in this chat use classic email and are not encrypted."
-///
-/// Used as the first info messages in newly created classic email threads.
-#define DC_STR_CHAT_UNENCRYPTED_EXPLANATON 230
-
 /// "Outgoing audio call"
 #define DC_STR_OUTGOING_AUDIO_CALL 232
 
@@ -7274,6 +7123,10 @@ void dc_event_unref(dc_event_t* event);
 
 /// "Message unpinned by %1$s."
 #define DC_STR_MESSAGE_UNPINNED_BY_OTHER 247
+
+/// Device message explaining that unencrypted messages
+/// can't be sent or received anymore.
+#define DC_STR_NO_MORE_UNENCRYPTED 250
 
 /**
  * @}
